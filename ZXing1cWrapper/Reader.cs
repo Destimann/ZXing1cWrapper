@@ -5,8 +5,10 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
-using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Windows.Forms;
 using ZXing;
 
@@ -18,11 +20,27 @@ namespace ZXing1cWrapper
     public interface IBarcodeReader
     {
         string Decode(string filePath);
+        string DecodeToJson(string filePath);
+        void SetOutputFolder(string folderPath);
+        void ResetOutputFolder();
         string ShowCropDialog(string filePath);
         void SetCropArea(int x, int y, int width, int height);
         void ResetCropArea();
         void SetFormatsBarCode(string formatsCommaSeparated);
         void SetCropAreaPercent(double xPct, double yPct, double wPct, double hPct);
+    }
+
+    [DataContract]
+    internal class ScanPageResult
+    {
+        [DataMember(Name = "page")]
+        public int Page { get; set; }
+
+        [DataMember(Name = "barcode")]
+        public string Barcode { get; set; }
+
+        [DataMember(Name = "imagePath")]
+        public string ImagePath { get; set; }
     }
 
     [ComVisible(true)]
@@ -34,6 +52,17 @@ namespace ZXing1cWrapper
         private Rectangle _cropArea = Rectangle.Empty;
         private List<BarcodeFormat> _formats = new List<BarcodeFormat>();
         private double _cropPx = 0, _cropPy = 0, _cropPw = 0, _cropPh = 0;
+        private string _outputFolder = string.Empty;
+
+        public void SetOutputFolder(string folderPath)
+        {
+            _outputFolder = string.IsNullOrWhiteSpace(folderPath) ? string.Empty : folderPath.Trim();
+        }
+
+        public void ResetOutputFolder()
+        {
+            _outputFolder = string.Empty;
+        }
 
         public void SetCropArea(int x, int y, int width, int height)
         {
@@ -70,18 +99,40 @@ namespace ZXing1cWrapper
 
         public string Decode(string filePath)
         {
+            List<ScanPageResult> items = ProcessFileInternal(filePath);
+            List<string> codes = new List<string>(items.Count);
+            foreach (var item in items)
+            {
+                codes.Add(item.Barcode);
+            }
+            return string.Join(";", codes);
+        }
+
+        public string DecodeToJson(string filePath)
+        {
+            List<ScanPageResult> items = ProcessFileInternal(filePath);
+            return SerializeToJson(items);
+        }
+
+        private List<ScanPageResult> ProcessFileInternal(string filePath)
+        {
             if (string.IsNullOrWhiteSpace(filePath))
                 throw new ArgumentNullException(nameof(filePath), "Путь к файлу не указан.");
 
             if (!File.Exists(filePath))
                 throw new FileNotFoundException($"Файл не найден: {filePath}");
 
+            bool savePages = !string.IsNullOrWhiteSpace(_outputFolder);
+            if (savePages && !Directory.Exists(_outputFolder))
+                Directory.CreateDirectory(_outputFolder);
+
             string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            string baseName = Path.GetFileNameWithoutExtension(filePath);
 
             switch (ext)
             {
                 case ".pdf":
-                    return ProcessPdf(filePath);
+                    return ProcessPdf(filePath, baseName, savePages);
 
                 case ".jpg":
                 case ".jpeg":
@@ -89,16 +140,17 @@ namespace ZXing1cWrapper
                 case ".bmp":
                 case ".tif":
                 case ".tiff":
-                    return ProcessImage(filePath);
+                    return ProcessImage(filePath, baseName, savePages);
 
                 default:
                     throw new NotSupportedException($"Формат файла '{ext}' не поддерживается. Разрешены только PDF и изображения.");
             }
         }
 
-        private string ProcessPdf(string pdfPath)
+        private List<ScanPageResult> ProcessPdf(string pdfPath, string baseName, bool savePages)
         {
-            List<string> results = new List<string>();
+            var results = new List<ScanPageResult>();
+            string batchId = Guid.NewGuid().ToString("N").Substring(0, 8);
 
             using (var doc = PdfDocument.Load(pdfPath))
             {
@@ -107,20 +159,62 @@ namespace ZXing1cWrapper
                     using (Bitmap pageBmp = (Bitmap)doc.Render(i, 300, 300, PdfRenderFlags.CorrectFromDpi))
                     {
                         string code = DecodeBitmap(pageBmp);
-                        results.Add(string.IsNullOrEmpty(code) ? "NOT_FOUND" : code);
+                        string resCode = string.IsNullOrEmpty(code) ? "NOT_FOUND" : code;
+                        string savedPath = string.Empty;
+
+                        if (savePages)
+                        {
+                            savedPath = Path.Combine(_outputFolder, $"{baseName}_{batchId}_page_{(i + 1):D3}.jpg");
+                            pageBmp.Save(savedPath, ImageFormat.Jpeg);
+                        }
+
+                        results.Add(new ScanPageResult
+                        {
+                            Page = i + 1,
+                            Barcode = resCode,
+                            ImagePath = savedPath
+                        });
                     }
                 }
             }
 
-            return string.Join(";", results);
+            return results;
         }
 
-        private string ProcessImage(string imagePath)
+        private List<ScanPageResult> ProcessImage(string imagePath, string baseName, bool savePages)
         {
+            var results = new List<ScanPageResult>();
+            string batchId = Guid.NewGuid().ToString("N").Substring(0, 8);
             using (Bitmap img = (Bitmap)Image.FromFile(imagePath))
             {
                 string code = DecodeBitmap(img);
-                return string.IsNullOrEmpty(code) ? "NOT_FOUND" : code;
+                string resCode = string.IsNullOrEmpty(code) ? "NOT_FOUND" : code;
+                string savedPath = string.Empty;
+
+                if (savePages)
+                {
+                    savedPath = Path.Combine(_outputFolder, $"{baseName}_{batchId}_page_001.jpg");
+                    img.Save(savedPath, ImageFormat.Jpeg);
+                }
+
+                results.Add(new ScanPageResult
+                {
+                    Page = 1,
+                    Barcode = resCode,
+                    ImagePath = savedPath
+                });
+            }
+
+            return results;
+        }
+
+        private static string SerializeToJson(List<ScanPageResult> items)
+        {
+            var serializer = new DataContractJsonSerializer(typeof(List<ScanPageResult>));
+            using (var ms = new MemoryStream())
+            {
+                serializer.WriteObject(ms, items);
+                return Encoding.UTF8.GetString(ms.ToArray());
             }
         }
 
@@ -131,7 +225,6 @@ namespace ZXing1cWrapper
 
             try
             {
-                // 1. Вырезаем область (Кроп) - ОСТАВЛЯЕМ БЕЗ ИЗМЕНЕНИЙ
                 if (_cropPw > 0 && _cropPh > 0)
                 {
                     int startX = (int)(original.Width * _cropPx);
@@ -179,20 +272,16 @@ namespace ZXing1cWrapper
                 if (_formats.Count > 0)
                     reader.Options.PossibleFormats = _formats;
 
-                // ==========================================
-                // ЗЕРКАЛЬНОЕ ОТРАЖЕНИЕ POWERSHELL-СКРИПТА
-                // ==========================================
-
                 // ШАГ 1: БЫСТРЫЙ ТЕСТ
                 var result = reader.Decode(cropped);
                 if (result != null) return result.Text;
 
-                // ШАГ 2: БИНАРИЗАЦИЯ ОРИГИНАЛА (Прямо в исходной переменной cropped!)
+                // ШАГ 2: БИНАРИЗАЦИЯ ОРИГИНАЛА
                 BinarizeInPlace(cropped, 200);
                 result = reader.Decode(cropped);
                 if (result != null) return result.Text;
 
-                // ШАГ 3: МАСШТАБИРОВАНИЕ (Увеличиваем УЖЕ бинаризованную картинку)
+                // ШАГ 3: МАСШТАБИРОВАНИЕ
                 int scaledW = (int)(cropped.Width * 2.5);
                 int scaledH = (int)(cropped.Height * 2.5);
 
@@ -200,19 +289,16 @@ namespace ZXing1cWrapper
                 {
                     using (Graphics g = Graphics.FromImage(scaled))
                     {
-                        // HighQualityBicubic сгладит жесткие пиксели после первой бинаризации
                         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                         g.DrawImage(cropped, 0, 0, scaledW, scaledH);
                     }
 
-                    // ТЕСТ ЧИСТОГО АПСКЕЙЛА (БЕЗ ПОЛЕЙ)
                     result = reader.Decode(scaled);
                     if (result != null) return result.Text;
 
-                    // ШАГ 4: БИНАРИЗАЦИЯ УВЕЛИЧЕННОЙ КОПИИ
+                    // ШАГ 4: БИНАРИЗАЦИЯ УВЕЛИЧЕННОЙ КОПИИ + БЕЛЫЕ ПОЛЯ
                     BinarizeInPlace(scaled, 200);
 
-                    // ДОБАВЛЕНИЕ БЕЛЫХ ПОЛЕЙ
                     int paddingX = 50;
                     int paddingY = 30;
                     int newWidth = scaledW + (paddingX * 2);
@@ -223,17 +309,14 @@ namespace ZXing1cWrapper
                         using (Graphics gAfter = Graphics.FromImage(paddedAfter))
                         {
                             gAfter.Clear(Color.White);
-                            // Отрисовываем бинаризованный scaled по центру
                             gAfter.DrawImage(scaled, paddingX, paddingY, scaledW, scaledH);
                         }
 
-                        // ДЕКОДИРОВАНИЕ С БИНАРИЗАЦИЕЙ И ПОЛЯМИ
                         result = reader.Decode(paddedAfter);
                         if (result != null) return result.Text;
-                    } // paddedAfter.Dispose() отрабатывает автоматически
+                    }
 
                     // ШАГ 5: ИНВЕРСИЯ
-                    // В скрипте инверсия ищется на $scaled (БЕЗ белых полей)
                     reader.Options.TryInverted = true;
                     result = reader.Decode(scaled);
                     if (result != null) return result.Text;
@@ -250,11 +333,10 @@ namespace ZXing1cWrapper
             }
         }
 
-        // алгоритм ImageProcessor, адаптированный под любой формат пикселей (24bpp и 32bpp)
         private static void BinarizeInPlace(Bitmap bmp, byte threshold)
         {
             int bytesPerPixel = Image.GetPixelFormatSize(bmp.PixelFormat) / 8;
-            if (bytesPerPixel < 3) return; // На случай если картинка уже 1bpp/8bpp
+            if (bytesPerPixel < 3) return;
 
             Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
             BitmapData bmpData = bmp.LockBits(rect, ImageLockMode.ReadWrite, bmp.PixelFormat);
@@ -273,7 +355,6 @@ namespace ZXing1cWrapper
                     for (int x = 0; x < bmp.Width; x++)
                     {
                         int i = rowOffset + (x * bytesPerPixel);
-                        // Формула люминесценции (B, G, R)
                         byte gray = (byte)(rgbValues[i] * 0.11 + rgbValues[i + 1] * 0.59 + rgbValues[i + 2] * 0.3);
                         byte bw = (gray < threshold) ? (byte)0 : (byte)255;
                         rgbValues[i] = rgbValues[i + 1] = rgbValues[i + 2] = bw;
@@ -315,24 +396,17 @@ namespace ZXing1cWrapper
                     if (form.ShowDialog() == DialogResult.OK)
                     {
                         var r = form.SelectedArea;
-                        // return $"{r.X};{r.Y};{r.Width};{r.Height}";
-                        // Переводим пиксели в проценты(от 0.0 до 1.0)
-                        // 1. Точные доли (то, что пользователь выделил впритирку)
                         double baseX = (double)r.X / imgToShow.Width;
                         double baseY = (double)r.Y / imgToShow.Height;
                         double baseW = (double)r.Width / imgToShow.Width;
                         double baseH = (double)r.Height / imgToShow.Height;
 
-                        // 2. Умное "раздутие" рамки (создаем огромную ловушку)
-                        // 20% ширины листа и 10% высоты листа
                         double padX = 0.20;
                         double padY = 0.10;
 
-                        // Сдвигаем левую и верхнюю границы (но не уходим в минус)
                         double outX = Math.Max(0, baseX - padX);
                         double outY = Math.Max(0, baseY - padY);
 
-                        // Растягиваем ширину и высоту (но не вылезаем за правый/нижний край картинки)
                         double outW = Math.Min(1.0 - outX, baseW + (padX * 2));
                         double outH = Math.Min(1.0 - outY, baseH + (padY * 2));
 
@@ -349,8 +423,6 @@ namespace ZXing1cWrapper
         }
     }
 
-
-    // --- ФОРМА ВЫДЕЛЕНИЯ ОБЛАСТИ МЫШКОЙ ---
     internal class CropForm : Form
     {
         public Rectangle SelectedArea { get; private set; }
