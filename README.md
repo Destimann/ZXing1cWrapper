@@ -3,6 +3,7 @@
 📖 **![Инфостарт](https://infostart.ru/bitrix/templates/sandbox_empty/assets/tpl/abo/img/logo.svg)
 [ZXing1CWrapper: COM-компонента для потокового распознавания штрихкодов из PDF-файлов в 1С]
 (https://infostart.ru/1c/articles/2856422/)**
+
 Библиотека на C# (.NET 4.0) для чтения штрихкодов из PDF-документов и изображений. Обертка над библиотеками `ZXing.Net` и `PdfiumViewer`, специально адаптированная для работы в среде 1С:Предприятие 8.
 
 ## Ключевые особенности
